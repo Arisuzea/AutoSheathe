@@ -1,6 +1,6 @@
 #include "PCH.h"
 
-#include "AutoSheatheWeapons.h"
+#include "AutoSheathe.h"
 
 #include <SimpleIni.h>
 #include <RE/T/TESCombatEvent.h>
