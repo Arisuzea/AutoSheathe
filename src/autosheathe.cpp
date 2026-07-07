@@ -1,8 +1,9 @@
 #include "PCH.h"
 
-#include "AutoSheathe.h"
+#include "AutoSheatheWeapons.h"
 
 #include <SimpleIni.h>
+#include <RE/T/TESCombatEvent.h>
 
 #include <atomic>
 #include <chrono>
@@ -16,9 +17,13 @@ namespace AutoSheathe
 
         struct Settings
         {
-            float timeBeforeAutoSheathe = 30.0f;
+            float timeBeforeAutoSheathe = 15.0f;
             bool  allowTimeSheathe      = true;
             bool  allowDialogueSheathe  = true;
+            bool  autoDrawOnCombatEnter = true;
+            bool  forceDrawnDuringCombat = true;
+            bool  autoSheatheAfterCombat = true;
+            float autoSheatheAfterCombatDelay = 3.0f;
         };
 
         Settings& GetSettings()
@@ -43,9 +48,14 @@ namespace AutoSheathe
             s.timeBeforeAutoSheathe = static_cast<float>(ini.GetDoubleValue("Settings", "AutoSheatheTime", s.timeBeforeAutoSheathe));
             s.allowTimeSheathe = ini.GetBoolValue("Settings", "AllowTimeSheathe", s.allowTimeSheathe);
             s.allowDialogueSheathe = ini.GetBoolValue("Settings", "AllowDialogueSheathe", s.allowDialogueSheathe);
+            s.autoDrawOnCombatEnter = ini.GetBoolValue("Settings", "AutoDrawOnCombatEnter", s.autoDrawOnCombatEnter);
+            s.forceDrawnDuringCombat = ini.GetBoolValue("Settings", "ForceDrawnDuringCombat", s.forceDrawnDuringCombat);
+            s.autoSheatheAfterCombat = ini.GetBoolValue("Settings", "AutoSheatheAfterCombat", s.autoSheatheAfterCombat);
+            s.autoSheatheAfterCombatDelay = static_cast<float>(ini.GetDoubleValue("Settings", "AutoSheatheAfterCombatDelay", s.autoSheatheAfterCombatDelay));
 
-            logger::info("Loaded settings: time={} allowTime={} allowDialogue={}",
-                s.timeBeforeAutoSheathe, s.allowTimeSheathe, s.allowDialogueSheathe);
+            logger::info("Loaded settings: time={} allowTime={} allowDialogue={} autoDraw={} forceDrawn={} autoSheatheAfterCombat={} delay={}",
+                s.timeBeforeAutoSheathe, s.allowTimeSheathe, s.allowDialogueSheathe,
+                s.autoDrawOnCombatEnter, s.forceDrawnDuringCombat, s.autoSheatheAfterCombat, s.autoSheatheAfterCombatDelay);
         }
 
         struct State
@@ -54,6 +64,8 @@ namespace AutoSheathe
             std::atomic<bool>              inMenu{ false };
             std::atomic<bool>              inAir{ false };
             std::atomic<bool>              running{ true };
+            std::atomic<Clock::time_point> combatEndTime{ Clock::now() };
+            std::atomic<bool>              awaitingPostCombatSheathe{ false };
         };
 
         State& GetState()
@@ -109,6 +121,42 @@ namespace AutoSheathe
             }
         }
 
+        void CheckPostCombatSheathe()
+        {
+            auto& settings = GetSettings();
+            if (!settings.autoSheatheAfterCombat) {
+                return;
+            }
+
+            auto& state = GetState();
+            if (!state.awaitingPostCombatSheathe.load()) {
+                return;
+            }
+
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            if (!player) {
+                return;
+            }
+
+            if (player->IsInCombat()) {
+                state.awaitingPostCombatSheathe.store(false);
+                return;
+            }
+            if (!player->AsActorState()->IsWeaponDrawn()) {
+                state.awaitingPostCombatSheathe.store(false);
+                return;
+            }
+            if (state.inMenu.load() || state.inAir.load()) {
+                return;
+            }
+
+            auto elapsed = std::chrono::duration<float>(Clock::now() - state.combatEndTime.load()).count();
+            if (elapsed >= settings.autoSheatheAfterCombatDelay) {
+                SheathePlayerWeapon();
+                state.awaitingPostCombatSheathe.store(false);
+            }
+        }
+
         class ActionSink : public RE::BSTEventSink<SKSE::ActionEvent>
         {
         public:
@@ -127,6 +175,14 @@ namespace AutoSheathe
 
                 if (a_event->type.get() == SKSE::ActionEvent::Type::kBeginDraw) {
                     MarkWeaponUsed();
+                } else if (a_event->type.get() == SKSE::ActionEvent::Type::kBeginSheathe ||
+                           a_event->type.get() == SKSE::ActionEvent::Type::kEndSheathe) {
+                    if (GetSettings().forceDrawnDuringCombat) {
+                        auto* player = RE::PlayerCharacter::GetSingleton();
+                        if (player && player->IsInCombat()) {
+                            player->DrawWeaponMagicHands(true);
+                        }
+                    }
                 }
 
                 return RE::BSEventNotifyControl::kContinue;
@@ -228,6 +284,46 @@ namespace AutoSheathe
             }
         };
 
+        class CombatSink : public RE::BSTEventSink<RE::TESCombatEvent>
+        {
+        public:
+            static CombatSink* GetSingleton()
+            {
+                static CombatSink sink;
+                return &sink;
+            }
+
+            RE::BSEventNotifyControl ProcessEvent(const RE::TESCombatEvent* a_event,
+                RE::BSTEventSource<RE::TESCombatEvent>*) override
+            {
+                if (!a_event) {
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+
+                auto* player = RE::PlayerCharacter::GetSingleton();
+                if (!player || a_event->actor.get() != player) {
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+
+                auto& settings = GetSettings();
+                auto& state = GetState();
+
+                if (a_event->newState.get() == RE::ACTOR_COMBAT_STATE::kCombat) {
+                    state.awaitingPostCombatSheathe.store(false);
+                    if (settings.autoDrawOnCombatEnter && !player->AsActorState()->IsWeaponDrawn()) {
+                        player->DrawWeaponMagicHands(true);
+                    }
+                } else if (a_event->newState.get() == RE::ACTOR_COMBAT_STATE::kNone) {
+                    if (settings.autoSheatheAfterCombat) {
+                        state.combatEndTime.store(Clock::now());
+                        state.awaitingPostCombatSheathe.store(true);
+                    }
+                }
+
+                return RE::BSEventNotifyControl::kContinue;
+            }
+        };
+
         void StartPollThread()
         {
             std::thread([]() {
@@ -235,7 +331,10 @@ namespace AutoSheathe
                 while (state.running.load()) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     if (auto* task = SKSE::GetTaskInterface()) {
-                        task->AddTask([]() { CheckAutoSheathe(); });
+                        task->AddTask([]() {
+                            CheckAutoSheathe();
+                            CheckPostCombatSheathe();
+                        });
                     }
                 }
             }).detach();
@@ -249,6 +348,7 @@ namespace AutoSheathe
         SKSE::GetActionEventSource()->AddEventSink(ActionSink::GetSingleton());
         RE::BSInputDeviceManager::GetSingleton()->AddEventSink(InputSink::GetSingleton());
         RE::UI::GetSingleton()->AddEventSink(MenuSink::GetSingleton());
+        RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESCombatEvent>(CombatSink::GetSingleton());
 
         if (auto* player = RE::PlayerCharacter::GetSingleton()) {
             player->AddAnimationGraphEventSink(AnimGraphSink::GetSingleton());
